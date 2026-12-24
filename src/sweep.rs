@@ -18751,10 +18751,20 @@ user-definitions
     fn a_large_elf_x64_function_keeps_its_jump_table() -> Result<()> {
         let small = FUNCTION_LIMITS.max_instructions / 2;
         let large = FUNCTION_LIMITS.max_instructions + 100;
-        for filler in [small, large] {
+        for (filler, earlier, status) in [
+            (small, false, AnalysisStatus::Complete),
+            (large, false, AnalysisStatus::Complete),
+            (small, true, AnalysisStatus::Complete),
+            // An earlier plan keeps the graph it was made with.
+            (large, true, AnalysisStatus::Partial),
+        ] {
             let bytes = elf_with_large_switch(filler);
             let fixture = Fixture::build_with_bytes(&bytes);
-            let plan = fixture.prepare();
+            let plan = if earlier {
+                fixture.prepare_profile(ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE)
+            } else {
+                fixture.prepare()
+            };
             assert_eq!(
                 run_sweep_slice(&fixture.root, &fixture.binary_id, &plan.sweep_id, 32)?.pending,
                 0
@@ -18767,8 +18777,8 @@ user-definitions
                 .context("missing stored entry")?;
             assert_eq!(
                 row.graph_status,
-                Some(AnalysisStatus::Complete),
-                "{filler} filler instructions"
+                Some(status),
+                "{filler} filler instructions, earlier plan: {earlier}"
             );
         }
         Ok(())
