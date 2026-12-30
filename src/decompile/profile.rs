@@ -1426,6 +1426,12 @@ impl SemanticProfile {
         self.has_outputs_027()
     }
 
+    /// Whether a value printed in place of a returned variable states its
+    /// width where C would compute in a narrower type.
+    pub(crate) const fn states_returned_widths(&self) -> bool {
+        self.has_outputs_027()
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
