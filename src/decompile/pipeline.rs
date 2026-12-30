@@ -2944,7 +2944,8 @@ fn native_forked(
                             && side.as_ref().is_some_and(|side| {
                                 calls::goes_on_by_reads(&side.format, &side.architecture)
                             }),
-                    );
+                    )
+                    .dropping_unread(profile.drops_unread_arguments());
                 let mut table = calls::recover_with_objc_arc(
                     &function,
                     callees,

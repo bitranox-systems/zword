@@ -4991,6 +4991,20 @@ impl SinceHere<'_> {
     fn goes_on_by_reads(self) -> bool {
         self.since.goes_on_by_reads()
     }
+
+    fn keeps(self, convention: CallConvention, last: usize) -> bool {
+        self.since.keeps(self.address, convention, last)
+    }
+
+    fn kept(self, convention: CallConvention) -> u32 {
+        self.since.kept(self.address, convention)
+    }
+
+    /// Whether the function wrote the register at `index` for this call or jump
+    /// alone (`SemanticProfile::drops_unread_arguments`).
+    fn sets(self, convention: CallConvention, index: usize) -> bool {
+        self.since.drops_unread() && self.since.set(self.address, convention) & (1 << index) != 0
+    }
 }
 
 /// `state` without the registers that hold only what they held in front of an
@@ -5122,6 +5136,9 @@ struct Settled {
     open: bool,
     /// The callee's own code says that it reads none.
     none: bool,
+    /// None is left because the callee cannot read any of those listed
+    /// ([`unread_behind`]). It may read one behind them.
+    emptied: bool,
 }
 
 /// Up to which of the registers in `state`, the last of which the function
@@ -5151,6 +5168,7 @@ fn settled_arguments(
         count,
         open,
         none: false,
+        emptied: false,
     };
     let untouched = |state: &[Option<(&Arg, Held)>]| {
         state
@@ -5205,6 +5223,36 @@ fn settled_arguments(
             doubtful &= !(u32::MAX << state.len());
         }
     }
+    let set_for_it = |without: u32| {
+        state.iter().enumerate().rposition(|(index, entry)| {
+            matches!(entry, Some((_, Held::Set))) && without & (1 << index) == 0
+        })
+    };
+    if let Some(address) = direct
+        && read_since.since.drops_unread()
+        && let last = state.len() - 1
+        && (read & (1 << last) != 0 || read_since.keeps(convention, last))
+    {
+        let floor = set_for_it(read | read_since.kept(convention)).map_or(0, |last| last + 1);
+        match unread_behind(state.len(), floor, address, convention, callees, stack) {
+            Some(0) => {
+                return Settled {
+                    emptied: true,
+                    ..settled(0, false)
+                };
+            }
+            Some(count) => {
+                state = &state[..count];
+                doubtful &= !(u32::MAX << count);
+                // It may end in one the function never wrote. The last one it
+                // set says which were read, as for a list that ends there.
+                read = (state.iter())
+                    .rposition(|entry| matches!(entry, Some((_, Held::Set))))
+                    .map_or(0, |last| read_since.read(convention, last));
+            }
+            None => {}
+        }
+    }
     let certain = state
         .iter()
         .enumerate()
@@ -5247,6 +5295,7 @@ fn settled_arguments(
                 count: 0,
                 open: false,
                 none: true,
+                emptied: false,
             };
         }
         Some(count) => &state[..count],
@@ -5270,6 +5319,29 @@ fn settled_arguments(
         return settled(up_to(mask), false);
     }
     settled(up_to(least.unwrap_or(0)), true)
+}
+
+/// Where the registers begin, among the `len` listed for a direct call, that its
+/// callee provably does not read, up to the end of the list. The first `floor` are
+/// never among them: the function set those for the call.
+///
+/// A callee that reads the last of them or one behind it for certain takes them
+/// all: a register it ignores in front of that one is a parameter, too. Nor is
+/// anything cut without a bound on what it may read.
+fn unread_behind(
+    len: usize,
+    floor: usize,
+    address: u64,
+    convention: CallConvention,
+    callees: &dyn CalleeSource,
+    stack: &StackEvidence<'_>,
+) -> Option<usize> {
+    let most = stack.may_read_before(len, callees, address, convention)?;
+    // It perhaps hands a register behind the list on to a function with variable
+    // arguments, which saves them all. That says nothing of those in the list.
+    let listed = most & !(u32::MAX << len);
+    let count = floor.max((32 - listed.leading_zeros()) as usize);
+    (count < len).then_some(count)
 }
 
 /// The position of the register a call goes through (`called_through`), also
@@ -6060,6 +6132,7 @@ fn arguments(
                 .map_or(0, |last| last + 1);
             let settled = settled_arguments(&state[..set_to], site, convention, callees, stack);
             let set = settled.count;
+            stack.emptied = settled.emptied;
             if !settled.open {
                 set_to = set;
             }
@@ -6131,6 +6204,17 @@ fn arguments(
             && reads_are_asked(convention)
             && !is_go_register_convention(convention);
     let own = |at: usize| matches!(state.get(at), Some(Some((_, Held::Entry))));
+    // No write is recorded at a jump out of the function. A register that an
+    // earlier call may change is saved before it and moved back behind it: it
+    // holds what the function received, and is set for the jump all the same. A
+    // pop that only drops a stack slot writes a register too, and sets nothing.
+    let restored = |at: usize| {
+        let since = stack
+            .read_since
+            .filter(|_| !is_popped(function, &state[at]));
+        since.is_some_and(|since| since.sets(convention, at))
+    };
+    let passed = |at: usize| received(at) || restored(at);
     // The function moved this register to the one in front of it, and it still
     // holds the same.
     let repeats = |at: usize| {
@@ -6154,7 +6238,7 @@ fn arguments(
                 count += 3;
             } else if (count..registers.len())
                 .take_while(|&at| own(at))
-                .any(received)
+                .any(passed)
             {
                 count += 1;
             } else {
@@ -6646,9 +6730,24 @@ struct ClosedReads {
     known: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, Option<u32>)>>,
     /// What `CalleeSource::used_reads` says of them.
     used: std::cell::RefCell<super::id_hash::InputMap<u64, (CallConvention, UsedReads)>>,
+    /// What bounds the registers that each of them reads ([`unread_behind`]).
+    bounds: std::cell::RefCell<super::id_hash::InputMap<u64, ReadBounds>>,
     divides: std::cell::OnceCell<bool>,
     /// `shown_arguments::uses_received` of the function.
     uses: std::cell::OnceCell<u32>,
+}
+
+/// How many callees of one function are asked which registers they may read.
+/// Each answer follows up to 64 bodies. Behind them the argument lists stay as
+/// the function shows them. Counted here and not in the source, the limit
+/// falls on the same call whatever other functions asked before.
+const MAX_BOUNDED_CALLEES: usize = 256;
+
+/// `CalleeSource::argument_reads` and `argument_reads_at_most` of a callee, the
+/// second only where it was needed.
+struct ReadBounds {
+    least: Option<u32>,
+    most: std::cell::OnceCell<Option<u32>>,
 }
 
 impl ClosedReads {
@@ -6658,6 +6757,31 @@ impl ClosedReads {
             let vars: Vec<_> = (registers.iter().map(|root| register(function, root))).collect();
             shown_arguments::uses_received(function, &vars)
         })
+    }
+
+    /// The registers the callee at `address` may read, unless it reads the
+    /// last of the first `len` or one behind it for certain.
+    fn may_read_before(
+        &self,
+        len: usize,
+        callees: &dyn CalleeSource,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<u32> {
+        let mut bounds = self.bounds.borrow_mut();
+        if bounds.len() == MAX_BOUNDED_CALLEES && !bounds.contains_key(&address) {
+            return None;
+        }
+        let bounds = bounds.entry(address).or_insert_with(|| ReadBounds {
+            least: callees.argument_reads(address, convention),
+            most: std::cell::OnceCell::new(),
+        });
+        if bounds.least.unwrap_or(0) >> (len - 1) != 0 {
+            return None;
+        }
+        *bounds
+            .most
+            .get_or_init(|| callees.argument_reads_at_most(address, convention))
     }
 
     /// Whether the function calls one of the two run-time helpers of 32-bit ARM
@@ -6714,6 +6838,8 @@ struct StackEvidence<'a> {
     /// Whether registers are shown that the call may only hand on
     /// ([`RecoveredCall::marked`]).
     marked: bool,
+    /// [`Settled::emptied`].
+    emptied: bool,
     /// What stands in R2 or R3 may be an argument, and the list does not say
     /// so ([`arm::Behind::Open`]); or what the function set in a register behind
     /// the list, for a callee without code to look at.
@@ -6725,6 +6851,18 @@ struct StackEvidence<'a> {
 }
 
 impl StackEvidence<'_> {
+    /// [`ClosedReads::may_read_before`] with the answers of the function.
+    fn may_read_before(
+        &self,
+        len: usize,
+        callees: &dyn CalleeSource,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<u32> {
+        self.closed?
+            .may_read_before(len, callees, address, convention)
+    }
+
     /// `CalleeSource::closed_argument_reads`, asked once per callee.
     fn closed_reads(
         &self,
@@ -7991,7 +8129,12 @@ fn describe(
     // into its register before the call, and a register an earlier call
     // clobbered holds nothing of the caller's. Nor does one the stack
     // protector used up (`guard_registers`), and behind the first register
-    // without an argument there is none in another.
+    // without an argument there is none in another. The same holds where the
+    // callee cannot read what the caller set (`Settled::emptied`): of a register
+    // behind the list that the callee may read, a list that keeps an argument
+    // says nothing either. A tail call then prints as forwarded and not as `()`:
+    // its callee may still read a register or a word on the stack that the
+    // function received.
     let no_register_arguments = valid_c
         && arity == Source::Heuristic
         && args.is_empty()
@@ -7999,9 +8142,10 @@ fn describe(
         && contract_arg.is_none()
         && objc_arc.is_none()
         && site.convention.is_some_and(|convention| {
-            stack
-                .read_since
-                .is_some_and(|since| since.spent(convention) & 1 != 0)
+            stack.emptied
+                || stack
+                    .read_since
+                    .is_some_and(|since| since.spent(convention) & 1 != 0)
                 || clobbered_arguments(function, site, convention, calls_at)
         });
     // Whether the count is an inference from the caller's writes or the

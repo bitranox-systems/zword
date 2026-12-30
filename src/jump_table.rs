@@ -440,7 +440,8 @@ pub use reentry::ReentryGuardEvidence;
 pub(crate) use remap::rows as remapped_rows;
 #[cfg(test)]
 pub(crate) use unguarded::tests::{
-    code_elf as unguarded_elf_of, elf_fixture as unguarded_elf_fixture,
+    build_elf_of as elf_of_functions, code_elf as unguarded_elf_of,
+    elf_fixture as unguarded_elf_fixture,
 };
 pub(crate) use values::MAX_GUARDED_ROWS;
 

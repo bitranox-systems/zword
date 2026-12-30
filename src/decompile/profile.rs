@@ -1450,6 +1450,13 @@ impl SemanticProfile {
         self.has_outputs_027() && self.has_itanium_names()
     }
 
+    /// Whether a call lists no argument that neither its callee nor a function
+    /// that one hands registers to can read (`calls::unread_behind`). For ELF
+    /// x86-64 code, as [`Self::has_unguarded_tables`].
+    pub(crate) const fn drops_unread_arguments(&self) -> bool {
+        self.has_outputs_027() && self.has_itanium_names()
+    }
+
     pub(crate) const fn has_shown_stores(&self) -> bool {
         self.passes.contains(PassSet::SHOWN_STORES)
     }
@@ -3128,7 +3135,9 @@ pub(crate) fn without_explicit_returns(base: &'static SemanticProfile) -> &'stat
 /// ([`SemanticProfile::has_pointer_tail_calls`]), and a function that ends in
 /// one has a signature only then. Read without them, such a callee would answer
 /// nothing while its own run answers, and what a caller finds would depend on
-/// which of the two came first.
+/// which of the two came first. A function that only seemed to hand on a register
+/// also has a parameter less with them
+/// ([`SemanticProfile::drops_unread_arguments`]).
 pub(crate) fn callee_reader(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(
         base,

@@ -11487,6 +11487,7 @@ mod tests {
     mod outputs_026_keys;
     mod outputs_027_keys;
     mod status_consistency;
+    mod unread_arguments;
 
     /// The keys `detached_semantic_keys` lists below the bit 98 key, which
     /// is checked here: it is the newest key below bit 99 with the bit and
