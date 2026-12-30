@@ -5338,7 +5338,10 @@ fn own_body<'a>(
             profile.has_repeated_tail_jumps(),
             profile.has_mixed_tail_jumps(),
             profile.has_arm32_apcs_frames(),
-            profile.has_outputs_025_later(),
+            super::calls::NewerLayers {
+                later: profile.has_outputs_025_later(),
+                pointer_tails: profile.has_pointer_tail_calls(),
+            },
         );
         let refused = super::calls::refused_tail_targets(&prepared, Some(&side));
         if refused.is_empty() {

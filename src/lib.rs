@@ -249,6 +249,7 @@ pub mod ssa;
 // Uses FFI the standard library does not cover (SUP-A1).
 #[allow(unsafe_code)]
 pub mod store;
+mod stored_code;
 pub mod strings;
 pub mod sweep;
 mod sweep_results;

@@ -432,9 +432,9 @@ mod shifted;
 pub(crate) mod unguarded;
 #[path = "jump_table_values.rs"]
 pub(crate) mod values;
-pub(crate) use checked_rows::SAVED_DESTINATION;
 #[cfg(test)]
 pub(crate) use checked_rows::tests::open_elf_fixture;
+pub(crate) use checked_rows::{SAVED_DESTINATION, extent_around};
 pub(crate) use general::{MAX_DISPATCH_INSTRUCTIONS, MAX_ENTRIES as MAX_GUARDED_ENTRIES};
 pub use reentry::ReentryGuardEvidence;
 pub(crate) use remap::rows as remapped_rows;

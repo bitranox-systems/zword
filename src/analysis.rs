@@ -6359,6 +6359,16 @@ fn refine(
     {
         push_warning(&mut graph.warnings, warning);
     }
+    if unoptimized_dispatch.checked_rows
+        && let Some(warning) = crate::stored_code::no_stored_case(image, &graph)
+    {
+        push_warning(&mut graph.warnings, warning);
+    }
+    if unoptimized_dispatch.checked_rows {
+        for warning in crate::stored_code::function_tables(image, &graph) {
+            push_warning(&mut graph.warnings, warning);
+        }
+    }
     // A path cut where it leaves the function is a gap of the graph: what
     // runs after the call, if anything does, is not in it. The first round can
     // find such a call in code that runs on into another function, behind a
@@ -11304,7 +11314,8 @@ mod refusals_kept {
 /// [`refusals_kept`], one that counts against a jump table takes the place
 /// of one that does not. The decompiler reads where the jumps into other
 /// functions are, so such a warning gives way last, and takes the place of
-/// any other that does not count.
+/// any other that does not count. What the stored addresses say about a jump
+/// without a table refuses none, so those stay.
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     if warnings.len() < MAX_WARNINGS {
         warnings.push(message);
@@ -11316,7 +11327,8 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
     if !refusals_kept::active() || leaves_tables_alone(&message, false) {
         return;
     }
-    let refuses = !leaves_tables_alone(&message, true);
+    let refuses =
+        !leaves_tables_alone(&message, true) && !crate::stored_code::is_evidence(&message);
     let last = |goes: &dyn Fn(&str) -> bool| warnings.iter().rposition(|warning| goes(warning));
     // Where none of these goes, the list is all reasons to refuse a table,
     // and one more adds nothing.

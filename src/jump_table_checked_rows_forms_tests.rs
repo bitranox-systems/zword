@@ -7,7 +7,7 @@ use super::tests::{
     rows, targets,
 };
 use super::{OPEN_ROWS, RELOADED_SELECTOR, SAVED_BASE};
-use crate::analysis::{AnalysisProfile, FunctionGraph};
+use crate::analysis::{AnalysisProfile, FunctionGraph, Limits};
 use crate::decompile::{DecompilationStatus, pipeline};
 use crate::jump_table::JumpTableEvidence;
 use crate::x86_code_scan::lea_targets;
@@ -557,6 +557,322 @@ fn a_table_is_refused_wherever_its_work_ends() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Behind the teardown of its frame a function jumps to another one, however
+/// it came by the pointer. Without a teardown, a row of a table may be a case.
+#[test]
+fn a_jump_behind_the_teardown_of_the_frame_is_a_tail_call() -> anyhow::Result<()> {
+    for (name, form) in [
+        ("row of functions", &forms::ROW_OF_FUNCTIONS),
+        ("call result", &forms::CALL_RESULT),
+        ("fixed function", &forms::FIXED_FUNCTION),
+        ("pushed on one path", &forms::PUSHED_ON_ONE_PATH),
+    ] {
+        let (graph, _) = read(name, form, &[0; 16])?;
+        let (text, status) = text(&graph);
+        assert!(text.contains("/* tail call */"), "{name}: {text}");
+        assert!(!text.contains("__jump_indirect"), "{name}: {text}");
+        assert_eq!(status, DecompilationStatus::Complete, "{name}: {text}");
+    }
+    for (name, form) in [
+        ("no teardown", &forms::ROW_WITHOUT_TEARDOWN),
+        ("row and base", &forms::ROW_AND_BASE),
+        ("half a pointer", &forms::ROW_OF_HALVES),
+        ("address no code has", &forms::ADDRESS_NO_CODE_HAS),
+        ("address in the function", &forms::ADDRESS_IN_ITSELF),
+        ("table at half a pointer", &forms::TABLE_AT_HALF_A_POINTER),
+    ] {
+        let (graph, _) = read(name, form, &[0; 16])?;
+        stays_a_jump(name, &graph);
+    }
+    Ok(())
+}
+
+/// A function that ends in such a jump says the same of itself in its own run
+/// and when a caller reads it, or what its callers show would depend on
+/// which came first.
+#[test]
+fn a_function_ending_in_a_tail_call_answers_its_callers_alike() -> anyhow::Result<()> {
+    use crate::decompile::{
+        calls::CalleeSource, library_types::BodyReturn, pipeline::signature_both_ways,
+        return_uses::UnreadResult,
+    };
+    /// No caller of the function reads its result, so it returns nothing.
+    struct Unread;
+    impl CalleeSource for Unread {
+        fn unread_result(&self, address: u64) -> Option<std::sync::Arc<UnreadResult>> {
+            (address == TEXT).then(|| {
+                std::sync::Arc::new(UnreadResult {
+                    calls: vec![TEXT + 0x1000],
+                    jumps: Vec::new(),
+                    float_handed_on: false,
+                    reached_calls: Default::default(),
+                    vector: None,
+                    handed_on: Vec::new(),
+                    entered_above: false,
+                    entered_from: None,
+                    past_switch: false,
+                    jumps_in_own_row: Default::default(),
+                })
+            })
+        }
+    }
+    let (graph, _) = read("row of functions", &forms::ROW_OF_FUNCTIONS, &[0; 16])?;
+    let (text, status) = text(&graph);
+    assert!(text.contains("/* tail call */"), "{text}");
+    assert_eq!(status, DecompilationStatus::Complete, "{text}");
+    let answer = signature_both_ways(&graph, &Unread);
+    let returns = answer.map(|answer| answer.returns);
+    assert_eq!(returns, Some(BodyReturn::Void));
+    Ok(())
+}
+
+fn stays_a_jump(name: &str, graph: &FunctionGraph) {
+    let (text, status) = text(graph);
+    assert!(text.contains("__jump_indirect("), "{name}: {text}");
+    assert!(!text.contains("/* tail call */"), "{name}: {text}");
+    assert_ne!(status, DecompilationStatus::Complete, "{name}: {text}");
+}
+
+/// The rows of a table of pointers.
+fn pointers(targets: &[u64]) -> Vec<u8> {
+    targets.iter().flat_map(|row| row.to_le_bytes()).collect()
+}
+
+/// A function whose frame belongs to one path only tears it down in front of
+/// its switch as well. The rows are then its own cases.
+#[test]
+fn a_row_that_may_be_a_case_is_no_tail_call() -> anyhow::Result<()> {
+    for (name, form) in [
+        ("one table", &forms::ROW_OF_CASES),
+        ("two paths", &forms::ROW_OF_CASES_ON_TWO_PATHS),
+        ("selected", &forms::ROW_OF_CASES_SELECTED),
+        ("in a loop", &forms::ROW_OF_CASES_FOUND_IN_A_LOOP),
+    ] {
+        let (graph, _) = read(name, form, &pointers(form.cases))?;
+        stays_a_jump(name, &graph);
+    }
+    Ok(())
+}
+
+/// The addresses the image stores tell a table of functions from one of
+/// cases: only a function whose own code is stored nowhere has no cases there.
+#[test]
+fn a_row_is_a_function_when_no_case_is_stored() -> anyhow::Result<()> {
+    let form = &forms::ROW_OF_FUNCTIONS;
+    let inside = form.jump;
+    let behind = TEXT + form.size;
+    let mut apart = vec![0; 3];
+    apart.extend(pointers(&[inside]));
+    for (name, rodata, is_call) in [
+        ("other function", pointers(&[behind, behind]), true),
+        ("the function itself", pointers(&[behind, TEXT]), true),
+        ("one case", pointers(&[behind, inside]), false),
+        ("case apart from the table", apart, false),
+    ] {
+        let (graph, _) = read(name, form, &rodata)?;
+        if is_call {
+            let (text, status) = text(&graph);
+            assert!(text.contains("/* tail call */"), "{name}: {text}");
+            assert_eq!(status, DecompilationStatus::Complete, "{name}: {text}");
+        } else {
+            stays_a_jump(name, &graph);
+        }
+    }
+    // The code itself takes the address of a case and may store it.
+    let (graph, _) = read("own address", &forms::ROW_BESIDE_OWN_ADDRESS, &[0; 16])?;
+    stays_a_jump("own address", &graph);
+    // Loaded at another address than linked for, without the relocations
+    // that would name what the data holds then.
+    let mut moved = build_elf_of(form.code, &[(TEXT, form.size)], &[0; 16]);
+    moved[16] = 3; // ET_DYN
+    let (graph, _) = analyzed(&moved, form.jump, AnalysisProfile::Current, "moved")?;
+    stays_a_jump("moved", &graph);
+    Ok(())
+}
+
+/// The dynamic section of a file loaded where it was linked can hold packed
+/// relocations, and a packed one names a stored address no search finds.
+#[test]
+fn a_row_is_no_function_beside_packed_relocations() -> anyhow::Result<()> {
+    const DT_FLAGS: u64 = 30;
+    const DT_RELR: u64 = 36;
+    let form = &forms::ROW_OF_FUNCTIONS;
+    for (tag, is_call) in [(DT_FLAGS, true), (DT_RELR, false)] {
+        // The section of one entry and its end is all the data there is.
+        let data = pointers(&[tag, 0, 0, 0]);
+        let mut elf = build_elf_of(form.code, &[(TEXT, form.size)], &data);
+        // A third program header: the second one again as PT_DYNAMIC.
+        elf.copy_within(120..176, 176);
+        elf[176] = 2;
+        elf[56] = 3;
+        let (graph, _) = analyzed(&elf, form.jump, AnalysisProfile::Current, "packed")?;
+        if is_call {
+            let (text, status) = text(&graph);
+            assert!(text.contains("/* tail call */"), "tag {tag}: {text}");
+            assert_eq!(status, DecompilationStatus::Complete, "tag {tag}: {text}");
+        } else {
+            stays_a_jump("packed relocations", &graph);
+        }
+    }
+    Ok(())
+}
+
+/// `ROW_OF_FUNCTIONS` in an image the loader moves, whose dynamic section
+/// holds `tags` and names one relocation row and the symbol 1.
+fn relocated(tags: &[u64], row: &[u64], symbol: &[u64]) -> Vec<u8> {
+    const DYNAMIC: u64 = RODATA + 0x40;
+    let form = &forms::ROW_OF_FUNCTIONS;
+    let mut data = pointers(&[TEXT + form.size; 8]);
+    data.extend(pointers(tags));
+    let size = 8 * tags.len() as u64;
+    data.resize((RELOCATION - RODATA) as usize, 0);
+    data.extend(pointers(row));
+    data.resize((SYMBOLS - RODATA) as usize + 24, 0);
+    data.extend(pointers(symbol));
+    let mut elf = build_elf_of(form.code, &[(TEXT, form.size)], &data);
+    elf[16] = 3; // ET_DYN
+    // A third program header: PT_DYNAMIC, a part of the second one.
+    elf.copy_within(120..176, 176);
+    elf[176] = 2;
+    elf[56] = 3;
+    let offset = 0x2000 + DYNAMIC - RODATA;
+    let fields = [offset, DYNAMIC, DYNAMIC, size, size];
+    elf[184..224].copy_from_slice(&pointers(&fields));
+    elf
+}
+
+const RELOCATION: u64 = RODATA + 0x100;
+const SYMBOLS: u64 = RODATA + 0x140;
+const RELA: u64 = 7;
+const JMPREL: u64 = 23;
+
+/// The tags of a dynamic section with one relocation row in `table`.
+fn one_row_in(table: u64) -> [u64; 10] {
+    let size = if table == RELA { 8 } else { 2 };
+    [table, RELOCATION, size, 24, 20, 7, 6, SYMBOLS, 0, 0]
+}
+
+/// The loader stores the address of a symbol where a relocation names one, and
+/// a symbol can lie inside a function. Only what the relocations of a moved
+/// image name is stored in it.
+#[test]
+fn a_row_is_no_function_where_the_loader_stores_a_case() -> anyhow::Result<()> {
+    let form = &forms::ROW_OF_FUNCTIONS;
+    let inside = form.jump;
+    let behind = TEXT + form.size;
+    // The table, the type, the symbol and its value, and the addend.
+    for (name, table, kind, symbol, value, addend, is_call) in [
+        ("relative, behind", RELA, 8, 0, 0, behind, true),
+        ("relative, a case", RELA, 8, 0, 0, inside, false),
+        ("relative, with a symbol", RELA, 8, 1, behind, inside, false),
+        ("wide relative, behind", RELA, 38, 0, 0, behind, true),
+        ("wide relative, a case", RELA, 38, 0, 0, inside, false),
+        ("symbol behind", RELA, 1, 1, behind, 0, true),
+        ("symbol in it", RELA, 1, 1, inside, 0, false),
+        ("beside a symbol", RELA, 1, 1, TEXT, inside - TEXT, false),
+        ("got slot", RELA, 6, 1, inside, 0, false),
+        ("plt slot", JMPREL, 7, 1, inside, 0, false),
+        ("plt slot of a function", JMPREL, 7, 1, behind, 0, true),
+        ("symbol of another file", RELA, 6, 1, 0, 0, true),
+        ("thread offset", RELA, 18, 1, behind, 0, true),
+        ("unknown type", RELA, 99, 1, behind, 0, false),
+    ] {
+        let row = [RODATA, symbol << 32 | kind, addend];
+        let elf = relocated(&one_row_in(table), &row, &[0x12 << 32, value, 0]);
+        let (graph, _) = analyzed(&elf, form.jump, AnalysisProfile::Current, "loader")?;
+        if is_call {
+            let (text, _) = text(&graph);
+            assert!(text.contains("/* tail call */"), "{name}: {text}");
+        } else {
+            stays_a_jump(name, &graph);
+        }
+    }
+    Ok(())
+}
+
+/// Tables of another layout, more rows than may be read and symbols too far
+/// apart leave no answer.
+#[test]
+fn relocations_that_are_not_read_leave_no_answer() -> anyhow::Result<()> {
+    let known = one_row_in(JMPREL);
+    let changed = |at: usize, value: u64| {
+        let mut tags = known;
+        tags[at] = value;
+        tags
+    };
+    let read = |tags: &[u64], symbol: u64, limit: u64| -> anyhow::Result<_> {
+        let elf = relocated(tags, &[RODATA, symbol << 32 | 7, 0], &[0, TEXT, 0]);
+        Ok(opened("relocated", &elf)?.elf_loader_addresses(limit))
+    };
+    assert_eq!(read(&known, 1, 1)?, Some(vec![TEXT]));
+    assert_eq!(read(&known, 1, 0)?, None);
+    assert_eq!(read(&known, 1 << 24, 1)?, None);
+    // DT_PLTREL says the rows are of DT_REL.
+    assert_eq!(read(&changed(5, 17), 1, 1)?, None);
+    // The size, the symbols and the table are missing or elsewhere.
+    assert_eq!(read(&changed(2, 30), 1, 1)?, None);
+    assert_eq!(read(&changed(6, 30), 1, 1)?, None);
+    assert_eq!(read(&changed(1, 0x10_0000), 1, 1)?, None);
+    // DT_REL itself, rows of another size, and a table named twice.
+    for (tag, value, other) in [(17, 0, true), (9, 16, true), (9, 24, false), (2, 0, true)] {
+        let mut tags = vec![tag, value];
+        tags.extend(known);
+        assert_eq!(read(&tags, 1, 1)?.is_none(), other, "tag {tag}");
+    }
+    Ok(())
+}
+
+/// The decompiler reads in the warnings where the jumps into other functions
+/// are. Where they fill the list, none makes room for what the stored
+/// addresses say about another jump, which then stays one.
+#[test]
+fn a_full_list_keeps_the_jumps_into_other_functions() -> anyhow::Result<()> {
+    const JUMPS: usize = 130;
+    const KEPT: usize = 128;
+    let form = &forms::ROW_OF_FUNCTIONS;
+    for (jumps, is_call) in [(KEPT - 2, true), (JUMPS, false)] {
+        let before = 7 * jumps as u64;
+        let size = before + form.size;
+        let mut code = Vec::new();
+        for jump in 1..=jumps as u64 {
+            code.extend([0x74, 0x05, 0xe9]); // je over a jmp past the function
+            code.extend(((size - 7 * jump) as u32).to_le_bytes());
+        }
+        code.extend(form.code);
+        // The lea of the table, which has not moved with it.
+        let table = before as usize + 0xc;
+        code[table..table + 4].copy_from_slice(&(0xff0 - before as u32).to_le_bytes());
+        let functions = [(TEXT, size), (TEXT + size, 1)];
+        let data = pointers(&[TEXT + size; 2]);
+        let elf = build_elf_of(&code, &functions, &data);
+        let limits = Limits {
+            max_instructions: 1024,
+            max_blocks: 512,
+        };
+        let jump = form.jump + before;
+        let profile = AnalysisProfile::Current;
+        let (graph, _) = analyzed_within(&elf, jump, profile, "full", limits)?;
+        let kept = |prefix: &str| {
+            let warnings = graph.warnings.iter();
+            warnings.filter(|text| text.starts_with(prefix)).count()
+        };
+        assert_eq!(kept("tail jump: "), jumps.min(KEPT), "{:?}", graph.warnings);
+        assert_eq!(
+            kept(crate::stored_code::NO_STORED_CASE_WARNING_PREFIX),
+            usize::from(is_call)
+        );
+        let (text, _) = text(&graph);
+        assert_eq!(!text.contains("__jump_indirect("), is_call, "{text}");
+        // Sweep v186 keeps the graph without the warning.
+        let earlier = AnalysisProfile::PreUnguardedTables;
+        let (graph, _) = analyzed_within(&elf, jump, earlier, "full-earlier", limits)?;
+        let says =
+            |text: &String| text.starts_with(crate::stored_code::NO_STORED_CASE_WARNING_PREFIX);
+        assert!(!graph.warnings.iter().any(says), "{:?}", graph.warnings);
+    }
+    Ok(())
+}
+
 fn opened(name: &str, elf: &[u8]) -> anyhow::Result<crate::image::Image> {
     let path = std::env::temp_dir().join(format!("zword-{name}-{}", std::process::id()));
     std::fs::write(&path, elf)?;
@@ -584,6 +900,20 @@ fn an_address_named_many_times_is_kept_once() -> anyhow::Result<()> {
     assert_eq!(targets, named);
     assert!(targets.capacity() < TIMES as usize / 2);
     assert_eq!(lea_targets(&image, named.len() - 1), None);
+    Ok(())
+}
+
+/// A file with more data than the search may read has no answer, not the
+/// answer that no case is stored.
+#[test]
+fn a_search_that_stops_early_finds_nothing_out() -> anyhow::Result<()> {
+    let form = &forms::ROW_OF_FUNCTIONS;
+    let data = pointers(&[TEXT + form.size]);
+    let elf = build_elf_of(form.code, &[(TEXT, form.size)], &data);
+    let image = opened("stored-code", &elf)?;
+    let all = (form.code.len() + data.len()) as u64;
+    assert!(crate::stored_code::scan(&image, all).is_some());
+    assert!(crate::stored_code::scan(&image, all - 1).is_none());
     Ok(())
 }
 
@@ -667,5 +997,50 @@ fn work_used_up_over_the_graphs_of_a_function_leaves_a_warning() -> anyhow::Resu
     let (graph, table) = read("long", &form)?;
     assert!(table.is_none());
     assert!(stopped(&graph), "{:?}", graph.warnings);
+    Ok(())
+}
+
+/// A stored address inside a compiler-split part may be a case of any
+/// function, as the part does not say whose it is, but only of a jump that has
+/// the stack pointer where the part has it there.
+#[test]
+fn a_row_is_no_function_beside_a_stored_address_in_a_split_part() -> anyhow::Result<()> {
+    use crate::discovery::unwind_row_tests::elf_with_rows;
+    // Behind the unwind data that starts at RODATA, in the same segment.
+    const STORED: usize = 0x23f0;
+    let form = &forms::ROW_OF_FUNCTIONS;
+    let part = TEXT + 0x20;
+    let mut code = form.code.to_vec();
+    code.resize(0x20, 0x90);
+    code.extend([0x90, 0xc9, 0xc3]); // nop; leave; ret
+    let rows: [(u64, u64, &[u8]); 2] = [
+        (TEXT, TEXT + form.size, &[]),
+        // DW_CFA_def_cfa rbp+16: the row starts with the frame in place.
+        // DW_CFA_advance_loc 2, DW_CFA_def_cfa rsp+8: behind the `leave`.
+        (part, part + 3, &[0x0c, 6, 16, 0x42, 0x0c, 7, 8]),
+    ];
+    let elf = elf_with_rows(&code, &rows, &[], None);
+    assert_eq!(elf[STORED..STORED + 8], [0; 8]);
+    for (name, address, is_call) in [
+        ("nothing stored", 0, true),
+        ("behind the part", part + 3, true),
+        ("in the part, with its frame", part + 1, true),
+        ("in the part, without a frame", part + 2, false),
+    ] {
+        let mut elf = elf.clone();
+        elf[STORED..STORED + 8].copy_from_slice(&address.to_le_bytes());
+        let (graph, _) = analyzed(&elf, form.jump, AnalysisProfile::Current, name)?;
+        let warned = graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with(crate::stored_code::NO_STORED_CASE_WARNING_PREFIX));
+        assert_eq!(warned, is_call, "{name}: {:?}", graph.warnings);
+        if is_call {
+            let (text, _) = text(&graph);
+            assert!(text.contains("/* tail call */"), "{name}: {text}");
+        } else {
+            stays_a_jump(name, &graph);
+        }
+    }
     Ok(())
 }
