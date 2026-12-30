@@ -11040,6 +11040,7 @@ fn emit_with(
         jump_tables,
         profile.has_unoptimized_switches(),
         profile.has_guarded_clamps(),
+        profile.has_unguarded_tables(),
     );
     for switch in switches.values_mut() {
         // 0.2.6 has it for x86-64 code only.
