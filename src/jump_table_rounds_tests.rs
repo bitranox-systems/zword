@@ -67,6 +67,19 @@ impl Parts {
         self.code.extend([0xff, 0xc7, 0xc3]);
     }
 
+    /// The same with a row of eight values: `mov eax, edi; shr eax, 3; cmp edi,
+    /// 15; ja`. Such a table names no row, so it gets no later rounds.
+    fn chain_of_shifted_rows(&mut self, levels: usize) {
+        for _ in 0..levels {
+            let ret = self.at() + 0x1b;
+            self.code
+                .extend([0x89, 0xf8, 0xc1, 0xe8, 0x03, 0x83, 0xff, 0x0f, 0x77, 0x11]);
+            self.dispatch(&[ret, ret + 1]);
+            self.code.extend([0x90, 0xc3]);
+        }
+        self.code.extend([0xff, 0xc7, 0xc3]);
+    }
+
     /// `count` times: `test esi, esi`; `je` to what follows; a dispatch behind
     /// a guard of two rows, whose second case comes back behind the load of
     /// the row with `mov edx, esi`. The table is proposed in every round, and
@@ -148,10 +161,21 @@ fn a_chain_of_sixteen_tables_is_read() -> anyhow::Result<()> {
 /// tables of another kind ends where it did before.
 #[test]
 fn a_chain_of_other_tables_gets_no_more_rounds() -> anyhow::Result<()> {
+    // Tables of addresses are read as those of distances are.
+    let mut addresses = Parts::default();
+    addresses.chain_of_addresses(12);
+    let image = addresses.image("addresses")?;
+    for (profile, found) in [
+        (AnalysisProfile::Current, (12, 0)),
+        (AnalysisProfile::PreOutputs027, (8, 1)),
+    ] {
+        let graph = analyze_function_with_profile(&image, TEXT, LIMITS, profile, None)?;
+        assert_eq!(jumps(&graph), found);
+    }
     for (levels, found) in [(8, (8, 0)), (12, (8, 1))] {
         let mut parts = Parts::default();
-        parts.chain_of_addresses(levels);
-        let image = parts.image("addresses")?;
+        parts.chain_of_shifted_rows(levels);
+        let image = parts.image("shifted")?;
         for profile in [AnalysisProfile::Current, AnalysisProfile::PreOutputs027] {
             let graph = analyze_function_with_profile(&image, TEXT, LIMITS, profile, None)?;
             assert_eq!(jumps(&graph), found, "{levels}");

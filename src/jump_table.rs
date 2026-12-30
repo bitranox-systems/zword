@@ -412,6 +412,8 @@ pub(crate) struct DispatchForms {
 
 #[path = "jump_table_bounds.rs"]
 mod bounds;
+#[path = "jump_table_callee_ends.rs"]
+mod callee_ends;
 #[path = "jump_table_checked_rows.rs"]
 mod checked_rows;
 #[path = "jump_table_constant.rs"]

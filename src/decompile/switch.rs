@@ -728,12 +728,23 @@ fn recover_masked(
 }
 
 /// Whether the rows of `evidence` are the ones an x86-64 dispatch indexes
-/// directly: the one encoding [`recover_indexed`] reads, with no other table
-/// or proof between the index and the row.
+/// directly, as [`recover_indexed`] reads them.
 pub(crate) fn names_rows(evidence: &JumpTableEvidence) -> bool {
-    evidence.encoding == "x86_64_rip_relative_i32"
-        && evidence.index_remap.is_none()
-        && evidence.selector_proof.is_none()
+    row_size(evidence).is_some()
+}
+
+/// The size of the rows an x86-64 dispatch indexes directly, with no other
+/// table or proof between the index and the row: distances in position
+/// independent code, addresses in code linked to a fixed address.
+fn row_size(evidence: &JumpTableEvidence) -> Option<u32> {
+    if evidence.index_remap.is_some() || evidence.selector_proof.is_some() {
+        return None;
+    }
+    match evidence.encoding.as_str() {
+        "x86_64_rip_relative_i32" => Some(4),
+        "x86_64_absolute_u64" => Some(8),
+        _ => None,
+    }
 }
 
 /// Whether the only way into the dispatch is a guard that compares the low
@@ -804,9 +815,10 @@ fn is_zero_above(function: &Function, id: ValueId, bits: u16) -> bool {
 /// takes their number for granted, and then so does the switch
 /// (`Switch::assumed`), which keeps the function partial. Such a table has
 /// no default: one bounded by a guard belongs to [`recover_one`] and the
-/// layers it asks, and comes here only when [`guard_admits_rows`]. It has the
-/// one encoding `unguarded::infer` and `checked_rows` in `jump_table` write; a
-/// masked table with another is [`recover_masked`]'s alone. The selector is the
+/// layers it asks, and comes here only when [`guard_admits_rows`]. It has one
+/// of the encodings [`row_size`] knows, which `general::infer`,
+/// `unguarded::infer` and `checked_rows` in `jump_table` write; a masked
+/// table with another is [`recover_masked`]'s alone. The selector is the
 /// index of the one table row the target expression loads, checked for every
 /// row as a masked one is.
 fn recover_indexed(
@@ -815,9 +827,8 @@ fn recover_indexed(
     evidence: &JumpTableEvidence,
 ) -> Option<Switch> {
     let bounded = evidence.default_address.is_some();
-    if !names_rows(evidence)
-        || !(2..=crate::jump_table::MAX_GUARDED_ROWS).contains(&evidence.entries.len())
-    {
+    let size = row_size(evidence)?;
+    if !(2..=crate::jump_table::MAX_GUARDED_ROWS).contains(&evidence.entries.len()) {
         return None;
     }
     let block = function.blocks.get(dispatch as usize)?;
@@ -827,7 +838,7 @@ fn recover_indexed(
     else {
         return None;
     };
-    let row = row_index(function, *target);
+    let row = row_index(function, *target, size);
     if bounded
         && !row.is_some_and(|(index, _)| {
             guard_admits_rows(function, dispatch, index, evidence.entries.len())
@@ -880,6 +891,7 @@ fn sum_elsewhere(
     {
         return None;
     }
+    let size = row_size(evidence)?;
     let comes_from = |value: &Value, from: std::ops::Range<InsnIx>| {
         let members = function.origins.members(value.origin);
         members.iter().any(|insn| from.contains(insn))
@@ -890,7 +902,7 @@ fn sum_elsewhere(
         if value.uses == 0 || value.bits != 64 || !comes_from(value, guard..end) {
             continue;
         }
-        let Some(row) = row_index(function, id) else {
+        let Some(row) = row_index(function, id, size) else {
             continue;
         };
         let Some(switch) = switch_on_row(function, dispatch, evidence, row, id, targets) else {
@@ -981,19 +993,25 @@ fn fixed_row(
     })
 }
 
-/// The index `x` of the one load from `y + x * 4` in the expression at
+/// The index `x` of the one load from `y + x * size` in the expression at
 /// `target`, within `MAX_EXPRESSION_NODES` operations, and `y` when it is no
 /// constant (paths that set the table's address meet before the dispatch).
 /// `None` when there is no such load, or more than one.
-fn row_index(function: &Function, target: ValueId) -> Option<(ValueId, Option<ValueId>)> {
+fn row_index(
+    function: &Function,
+    target: ValueId,
+    size: u32,
+) -> Option<(ValueId, Option<ValueId>)> {
+    let shift = u128::from(size.trailing_zeros());
+    let size = u128::from(size);
     let constant = |id| constant(function, id);
     let scaled = |id: ValueId| match function.values.get(id as usize)?.op {
         Op::Bin(BinaryOp::ShiftLeft | BinaryOp::X86ShiftLeft, x, by) => {
-            (constant(by) == Some(2)).then_some(x)
+            (constant(by) == Some(shift)).then_some(x)
         }
         Op::Bin(BinaryOp::Multiply, a, b) => match (constant(a), constant(b)) {
-            (None, Some(4)) => Some(a),
-            (Some(4), None) => Some(b),
+            (None, Some(by)) if by == size => Some(a),
+            (Some(by), None) if by == size => Some(b),
             _ => None,
         },
         _ => None,

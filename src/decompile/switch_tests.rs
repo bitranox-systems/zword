@@ -1290,21 +1290,74 @@ fn only_elf_x64_graphs_of_0_2_7_show_a_row_number_as_the_selector() {
     }
 }
 
+/// Distances and addresses name the row. A table in another encoding, or with a
+/// second table between the index and the row, does not.
+#[test]
+fn tables_of_distances_and_of_addresses_name_their_rows() {
+    let mut table = evidence(&[0x10, 0x20]);
+    for (encoding, named) in [
+        ("x86_64_rip_relative_i32", true),
+        ("absolute64", false),
+        ("x86_64_absolute_u64", true),
+    ] {
+        table.encoding = encoding.to_owned();
+        assert_eq!(
+            crate::decompile::switch::names_rows(&table),
+            named,
+            "{encoding}"
+        );
+    }
+    table.index_remap = Some(IndexRemapEvidence {
+        address: TABLE,
+        file_offset: 0,
+        bytes: "0001".to_owned(),
+    });
+    assert!(!crate::decompile::switch::names_rows(&table));
+}
+
 fn guarded_rows_text(ir: &FunctionIr, layer: bool) -> String {
     guarded_rows_text_at(3, ir, layer)
 }
 
-/// The text of `ir`, whose dispatch is the instruction at `jump`.
+/// The text of `ir`, whose dispatch is the instruction at `jump`. With a
+/// table of addresses in place of the one of distances it is the same but
+/// for the jump itself.
 fn guarded_rows_text_at(jump: u64, ir: &FunctionIr, layer: bool) -> String {
     use crate::decompile::emit::tests::run_profile;
     use crate::decompile::profile;
-    let side = pe_side(jump, rip_relative_evidence(&[0x10, 0x20, 0x10, 0x30]));
+    let targets = [0x10, 0x20, 0x10, 0x30];
     let profile = if layer {
         profile::with_unguarded_tables()
     } else {
         profile::native()
     };
-    text(&run_profile(ir, Some(side), profile))
+    let run = |ir: &FunctionIr, table| text(&run_profile(ir, Some(pe_side(jump, table)), profile));
+    let distances = run(ir, rip_relative_evidence(&targets));
+    let mut table = evidence(&targets);
+    table.encoding = "x86_64_absolute_u64".to_owned();
+    let addresses = run(&through_addresses(jump, ir), table);
+    let shown = |text: &str| -> Vec<String> {
+        let lines = text
+            .lines()
+            .filter(|line| !line.contains("__jump_indirect"));
+        lines.map(str::to_owned).collect()
+    };
+    assert_eq!(shown(&distances), shown(&addresses));
+    assert_eq!(
+        distances.contains("__jump_indirect"),
+        addresses.contains("__jump_indirect"),
+        "{addresses}"
+    );
+    distances
+}
+
+/// `ir` with `jmp [0x5000 + rcx * 8]` as its dispatch, the instruction at
+/// `jump`.
+fn through_addresses(jump: u64, ir: &FunctionIr) -> FunctionIr {
+    let mut ir = ir.clone();
+    let block = ir.blocks.iter_mut().find(|block| block.start == jump);
+    block.expect("the dispatch").instructions[0].effects = vec![dispatch("rcx")];
+    ir
 }
 
 /// The guard compares ECX and the dispatch indexes with RCX: the compared

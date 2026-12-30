@@ -70,7 +70,7 @@ use super::values::{
 };
 use super::{Dispatch, JumpTableEntry, JumpTableEvidence, decode_any, register_name};
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
-use crate::image::Image;
+use crate::image::{Image, MAX_STATIC_TABLE_BYTES};
 
 /// Most rows a table that neither a mask nor guards bound is read for.
 /// Tables that guards bound have `MAX_GUARDED_ROWS`.
@@ -99,7 +99,7 @@ pub(crate) const SAVED_DESTINATION: &str = "every path to the jump brings it the
 
 /// The assumption of a guard that compares the stack slot from which the index
 /// was loaded before ([`super::origin::index_from_slot`]).
-const INDEX_FROM_SLOT: &str = "every path to the guard loaded the index from the stack slot that \
+pub(super) const INDEX_FROM_SLOT: &str = "every path to the guard loaded the index from the stack slot that \
                                the guard compares, which only the instructions that name it \
                                change in between";
 
@@ -261,11 +261,11 @@ fn row_count<'a>(
     image: &Image,
     graph: &'a FunctionGraph,
     (block, load_address): (&Block, u64),
-    (table, extent): (u64, &std::ops::Range<u64>),
+    (row, table, extent): (Row, u64, &std::ops::Range<u64>),
     bound: &Bound,
     pass: &mut Pass<'a>,
 ) -> Option<(usize, u64, Count)> {
-    let end = || open_rows(image, extent, table);
+    let end = || open_rows(image, extent, (row, table));
     match *bound {
         // A mask can admit values the program never has: the compiler then
         // leaves their rows out. Only the next table or other data shows
@@ -278,8 +278,8 @@ fn row_count<'a>(
             // Code that does not decode checks nothing. Too much work leaves
             // nothing to count the entries with, which refuses the table.
             let starts = pass.starts(image, extent);
-            let whole = |row: &[u8; 4]| {
-                row_target(table, row).is_some_and(|target| {
+            let whole = |bytes: &[u8]| {
+                row.target(table, bytes).is_some_and(|target| {
                     match (starts, extent.contains(&target)) {
                         (Some(starts), true) => starts[(target - extent.start) as usize],
                         (None, true) => true,
@@ -287,8 +287,9 @@ fn row_count<'a>(
                     }
                 })
             };
-            let all = read_rows(image, table, rows)
-                .is_some_and(|(_, bytes)| bytes.as_chunks::<4>().0.iter().all(whole));
+            let size = row.size();
+            let all = read_rows(image, table, rows * size)
+                .is_some_and(|(_, bytes)| bytes.chunks_exact(size).all(whole));
             if let Some((shown, End::Reference)) = end()
                 && !all
                 && shown < rows
@@ -296,7 +297,9 @@ fn row_count<'a>(
                 return Some((shown, mask_address, Count::Open));
             }
             // Whether other data can begin before the last row.
-            let count = if rows_to_next_data(image, table).is_none_or(|next| next < rows) {
+            let other = rows_to_next_data(image, (row, table)).is_none_or(|next| next < rows)
+                || row.may_be_cut(image, table, rows);
+            let count = if other {
                 Count::MaskAlone
             } else {
                 Count::Proved
@@ -317,6 +320,54 @@ fn row_count<'a>(
     }
 }
 
+/// What a row of a table holds.
+#[derive(Clone, Copy)]
+enum Row {
+    /// The distance from the table to a case, in 4 bytes.
+    Distance,
+    /// The address of a case, in 8 bytes.
+    Address,
+}
+
+impl Row {
+    fn size(self) -> usize {
+        match self {
+            Self::Distance => 4,
+            Self::Address => 8,
+        }
+    }
+
+    /// Where the row of these bytes leads in the table at `table`.
+    fn target(self, table: u64, bytes: &[u8]) -> Option<u64> {
+        match self {
+            Self::Distance => {
+                let distance = i32::from_le_bytes(bytes.try_into().ok()?);
+                table.checked_add_signed(i64::from(distance))
+            }
+            Self::Address => Some(u64::from_le_bytes(bytes.try_into().ok()?)),
+        }
+    }
+
+    /// Whether the code names an address between the first `rows` rows of the
+    /// table at `table` in a way that does not say that data begins there. The
+    /// base of a table of distances is a part of its rows, so code names it as
+    /// it is, with a `lea`. A table of addresses is named by the operand that
+    /// loads its row. A compiler takes the lowest index off that address (GCC,
+    /// for `switch (x)` on 3 to 7: `jmp qword ptr [rdi*8 + table - 24]`), so
+    /// it can lie in another table, which goes on behind it.
+    fn may_be_cut(self, image: &Image, table: u64, rows: usize) -> bool {
+        let Self::Address = self else {
+            return false;
+        };
+        let end = table.saturating_add((rows * self.size()) as u64);
+        image.absolute_data_operands().is_none_or(|named| {
+            named
+                .get(named.partition_point(|&address| address <= table))
+                .is_some_and(|&address| address < end)
+        })
+    }
+}
+
 /// The rows of the table at `table` and its place in the file, when every
 /// row leads to a case of the function at `extent`. Rows that are `checked`
 /// must lead to where its code, decoded in order, has an instruction.
@@ -324,17 +375,18 @@ fn read_entries(
     image: &Image,
     graph: &FunctionGraph,
     jump: &Instruction,
-    (table, rows, checked): (u64, usize, bool),
+    (row, (table, rows, checked)): (Row, (u64, usize, bool)),
     extent: &std::ops::Range<u64>,
     pass: &mut Pass<'_>,
 ) -> Option<(u64, Vec<JumpTableEntry>)> {
     pass.spend(rows)?;
-    let (table_file_offset, bytes) = read_rows(image, table, rows)?;
+    let size = row.size();
+    let (table_file_offset, bytes) = read_rows(image, table, rows * size)?;
     let jump_range = jump.ip()..jump.next_ip();
-    let table_range = table..table.saturating_add((rows * 4) as u64);
+    let table_range = table..table.saturating_add((rows * size) as u64);
     let mut entries = Vec::with_capacity(rows);
-    for (index, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let target_address = row_target(table, row)?;
+    for (index, bytes) in bytes.chunks_exact(size).enumerate() {
+        let target_address = row.target(table, bytes)?;
         if checked && extent.contains(&target_address) {
             let starts = pass.starts(image, extent)?;
             if !starts[usize::try_from(target_address - extent.start).ok()?] {
@@ -349,12 +401,12 @@ fn read_entries(
         {
             return None;
         }
-        let row_offset = (index * 4) as u64;
+        let row_offset = (index * size) as u64;
         entries.push(JumpTableEntry {
             index: u32::try_from(index).ok()?,
             entry_address: table.checked_add(row_offset)?,
             file_offset: table_file_offset.checked_add(row_offset)?,
-            bytes: crate::analysis::hex(row),
+            bytes: crate::analysis::hex(bytes),
             target_address,
         });
     }
@@ -406,12 +458,7 @@ impl Reading {
     ) -> Vec<Dispatch> {
         let jumps = self.jumps.take();
         let tables = self.tables;
-        let mut pass = Pass {
-            into: None,
-            frame: None,
-            reading: self,
-            forgot_kept: false,
-        };
+        let mut pass = Pass::new(image, self);
         let found = graph
             .blocks
             .iter()
@@ -423,12 +470,50 @@ impl Reading {
                             .is_none_or(|jumps| jumps.contains(&jump.address))
                 })
             })
-            .filter_map(|block| infer(image, graph, block, facts, &mut pass))
+            .filter_map(|block| read_jump(image, graph, block, facts, &mut pass))
             .take(tables)
             .collect();
         self.jumps = jumps;
         found
     }
+}
+
+/// The table that ends at the indirect jump of `block`, if any: with every
+/// path of the graph or, when that gives none, without those that end at a
+/// call of a function that does not return by [`super::callee_ends`].
+fn read_jump<'a>(
+    image: &Image,
+    graph: &'a FunctionGraph,
+    block: &'a Block,
+    facts: &impl Deref<Target = Facts>,
+    pass: &mut Pass<'a>,
+) -> Option<Dispatch> {
+    pass.ends_at_callees = false;
+    pass.callees.clear();
+    if let Some(found) = infer(image, graph, block, facts, pass)
+        .or_else(|| absolute::infer(image, graph, block, pass))
+    {
+        return Some(found);
+    }
+    let callees = std::mem::take(&mut pass.callees);
+    if !callees
+        .into_iter()
+        .any(|callee| pass.callee_end(callee).is_some())
+    {
+        return None;
+    }
+    pass.ends_at_callees = true;
+    let mut found = infer(image, graph, block, facts, pass).or_else(|| {
+        pass.callees.clear();
+        absolute::infer(image, graph, block, pass)
+    })?;
+    let ends = &pass.reading.callee_ends;
+    found.evidence.assumptions.extend(
+        pass.callees
+            .iter()
+            .filter_map(|callee| ends.get(callee).cloned().flatten()),
+    );
+    Some(found)
 }
 
 /// The table that ends at the indirect jump of `block`, if any. `facts`
@@ -487,16 +572,27 @@ fn infer<'a>(
         image,
         graph,
         (block, load_address),
-        (table, &extent),
+        (Row::Distance, table, &extent),
         &bound,
         pass,
     )?;
+    // One thing taken for granted is enough: a table that needs a path left
+    // out must have its rows proved.
+    if pass.ends_at_callees && count != Count::Proved {
+        return None;
+    }
     // Rows counted by guards or up to the table's end are checked against
     // the code too. The rows a mask admits are not, also where their number
     // is not proved (`Count::MaskAlone`).
     let checked = count == Count::Open || matches!(bound, Bound::Guards(_));
-    let (table_file_offset, entries) =
-        read_entries(image, graph, &jump, (table, rows, checked), &extent, pass)?;
+    let (table_file_offset, entries) = read_entries(
+        image,
+        graph,
+        &jump,
+        (Row::Distance, (table, rows, checked)),
+        &extent,
+        pass,
+    )?;
     Some(Dispatch {
         jump_address: jump.ip(),
         // Nothing may enter the instructions after the mask (without one,
@@ -590,19 +686,7 @@ fn guards<'a>(
     }
     let calls = Calls::KeepRegisters;
     let guarded = guarded_rows(graph, block, before, selector, calls, info, pass)?;
-    (guarded.kept.is_empty() || !calls_go(graph, pass)?).then_some(guarded)
-}
-
-/// Whether the function is Go code, whose own convention keeps none of these
-/// registers over a call (Go `abi-internal.md`, amd64 register table).
-fn calls_go(graph: &FunctionGraph, pass: &mut Pass<'_>) -> Option<bool> {
-    for block in &graph.blocks {
-        pass.spend(block.instructions.len())?;
-        if block.instructions.iter().any(|call| call.go_call.is_some()) {
-            return Some(true);
-        }
-    }
-    Some(false)
+    (guarded.kept.is_empty() || !absolute::calls_go(graph, pass)?).then_some(guarded)
 }
 
 /// What ends a table whose number of rows nothing proves.
@@ -614,52 +698,80 @@ enum End {
     Row,
 }
 
-/// Where a row of the table at `table` leads: it holds the distance from
-/// there.
-fn row_target(table: u64, row: &[u8; 4]) -> Option<u64> {
-    table.checked_add_signed(i64::from(i32::from_le_bytes(*row)))
-}
-
 /// How many whole rows fit between `table` and the next data address the code
 /// names. None when those addresses are not known.
-fn rows_to_next_data(image: &Image, table: u64) -> Option<usize> {
+fn rows_to_next_data(image: &Image, (row, table): (Row, u64)) -> Option<usize> {
     let targets = image.lea_data_targets()?;
     let next = targets.get(targets.partition_point(|&target| target <= table));
     Some(next.map_or(usize::MAX, |next| {
-        usize::try_from((next - table) / 4).unwrap_or(usize::MAX)
+        usize::try_from((next - table) / row.size() as u64).unwrap_or(usize::MAX)
     }))
 }
 
 /// The rows of the table at `table` when nothing proves their number: up to
 /// the first that leads out of the function, or to the next data address the
-/// code names. None without either end, or with fewer than two rows. The
+/// code names. None without either end, with fewer than two rows, or where the
+/// code may name the start of another table between them ([`Row::may_be_cut`]). The
 /// graph has no say in it: a table is kept only while the graph it completes
 /// still gives it the same rows.
-fn open_rows(image: &Image, extent: &std::ops::Range<u64>, table: u64) -> Option<(usize, End)> {
-    let limit = rows_to_next_data(image, table)?;
-    let bytes = image
-        .read_mapped_prefix(table, MAX_OPEN_ROWS * 4)
-        .ok()?
-        .bytes;
+fn open_rows(
+    image: &Image,
+    extent: &std::ops::Range<u64>,
+    (row, table): (Row, u64),
+) -> Option<(usize, End)> {
+    let limit = rows_to_next_data(image, (row, table))?;
+    let size = row.size();
+    // In steps of what the image reads at once, up to where the segment ends.
+    let mut bytes = Vec::new();
+    while bytes.len() < MAX_OPEN_ROWS * size {
+        let step = (MAX_OPEN_ROWS * size - bytes.len()).min(MAX_STATIC_TABLE_BYTES);
+        let place = table.checked_add(bytes.len() as u64)?;
+        match image.read_mapped_prefix(place, step) {
+            Ok(part) => {
+                let whole = part.bytes.len() == step;
+                bytes.extend(part.bytes);
+                if !whole {
+                    break;
+                }
+            }
+            Err(_) if !bytes.is_empty() => break,
+            Err(_) => return None,
+        }
+    }
     let unwind = image.unwind_facts();
-    let rows = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
+    let leads = |bytes: &[u8]| {
+        row.target(table, bytes)
+            .filter(|target| extent.contains(target) || unwind.in_fragment(*target))
+    };
+    // The index can be negative: `switch (x)` on -2 to 4 is a jump through
+    // `[rax*8 + table + 16]`. A row of the function in front of the named
+    // address can be a case that the rows behind it leave out.
+    if let Row::Address = row
+        && let Some(front) = table.checked_sub(size as u64)
+        && image
+            .read_mapped_prefix(front, size)
+            .is_ok_and(|front| leads(&front.bytes).is_some())
+    {
+        return None;
+    }
+    let mut read = bytes.chunks_exact(size);
+    let rows = read
+        .by_ref()
         .take(limit)
-        .take_while(|row| {
-            row_target(table, row)
-                .is_some_and(|target| extent.contains(&target) || unwind.in_fragment(target))
-        })
+        .take_while(|bytes| leads(bytes).is_some())
         .count();
     let end = if rows == limit {
         End::Reference
-    } else if rows < bytes.len() / 4 {
+    } else if rows < bytes.len() / size {
         End::Row
     } else {
         return None;
     };
-    (rows >= 2).then_some((rows, end))
+    // An address with the lowest index taken off it lies in front of its
+    // table: rows of the function behind that end can be the real ones.
+    let starts_later = matches!((row, end), (Row::Address, End::Row))
+        && read.filter_map(leads).any(|target| target != extent.start);
+    (rows >= 2 && !starts_later && !row.may_be_cut(image, table, rows)).then_some((rows, end))
 }
 
 /// The extent of the function at `entry` or, for a jump in a neighbour the
@@ -677,14 +789,13 @@ pub(crate) fn extent_around(
         })
 }
 
-/// The file offset and the bytes of the `rows` rows at `table`, read in
+/// The file offset and the `size` bytes of the rows at `table`, read in
 /// steps of what the image reads at once.
-fn read_rows(image: &Image, table: u64, rows: usize) -> Option<(u64, Vec<u8>)> {
-    let size = rows * 4;
+fn read_rows(image: &Image, table: u64, size: usize) -> Option<(u64, Vec<u8>)> {
     let mut file_offset = None;
     let mut bytes = Vec::with_capacity(size);
     while bytes.len() < size {
-        let step = (size - bytes.len()).min(crate::image::MAX_STATIC_TABLE_BYTES);
+        let step = (size - bytes.len()).min(MAX_STATIC_TABLE_BYTES);
         let done = bytes.len() as u64;
         let (at, part) = image
             .read_static_dispatch_table(table.checked_add(done)?, step)
@@ -699,6 +810,8 @@ fn read_rows(image: &Image, table: u64, rows: usize) -> Option<(u64, Vec<u8>)> {
     Some((file_offset?, bytes))
 }
 
+#[path = "jump_table_absolute_rows.rs"]
+mod absolute;
 #[cfg(test)]
 #[path = "jump_table_calls_forms.rs"]
 mod calls_forms;
@@ -717,6 +830,9 @@ mod guard_copy_forms;
 #[cfg(test)]
 #[path = "jump_table_guard_copy_tests.rs"]
 mod guard_copy_tests;
+#[cfg(test)]
+#[path = "jump_table_guarded_addresses_tests.rs"]
+mod guarded_addresses_tests;
 #[cfg(test)]
 #[path = "jump_table_origin_forms.rs"]
 mod origin_forms;

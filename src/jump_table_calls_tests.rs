@@ -2,23 +2,14 @@
 //! call before the dispatch, from code to text.
 
 use super::super::values::MAX_WORK;
+use super::OPEN_ROWS;
+use super::absolute::tests::{NO_CALL, NOWHERE, RBX_KEPT, mark_go_call, read_with};
 use super::calls_forms as forms;
 use super::forms::{Form, patched};
 use super::forms_tests::{is_a_switch, is_no_table, text};
-use super::tests::facts_of;
 use super::tests::{RODATA, TEXT, analyzed, build_elf_of, image_of, rows, targets};
-use super::{OPEN_ROWS, Reading};
 use crate::analysis::{AnalysisProfile, FunctionGraph};
 use crate::image::Image;
-
-/// An address no function covers.
-const NOWHERE: u64 = 0x40_8000;
-
-/// A `nop` as long as the call of a form, in place of it.
-const NO_CALL: &[u8] = &[0x0f, 0x1f, 0x44, 0x00, 0x00];
-
-const RBX_KEPT: &str =
-    "rbx keeps its value across a call, as the System V AMD64 calling convention requires";
 
 const R12_KEPT: &str =
     "r12 keeps its value across a call, as the System V AMD64 calling convention requires";
@@ -39,34 +30,6 @@ fn unread(name: &str, form: &Form) -> anyhow::Result<(Image, FunctionGraph)> {
     let (graph, table) = analyzed(&image, form.jump, AnalysisProfile::PreOutputs027, name)?;
     assert!(table.is_none(), "{name}, 0.2.6");
     Ok((image_of(&image, name)?, graph))
-}
-
-/// The jumps whose tables are read from `graph` with this much work, and what
-/// that took.
-fn read_with(image: &Image, graph: &FunctionGraph, work: usize) -> (Vec<u64>, usize) {
-    let mut reading = Reading::new();
-    reading.left = Some(work);
-    let found = reading.first(8).read(image, graph, &facts_of(image, graph));
-    let jumps = found.iter().map(|table| table.jump_address).collect();
-    (jumps, work - reading.left.unwrap_or(0))
-}
-
-/// Has the instruction at `address` recorded as a call of Go code.
-fn mark_go_call(graph: &mut FunctionGraph, address: u64) {
-    let call = graph
-        .blocks
-        .iter_mut()
-        .flat_map(|block| &mut block.instructions)
-        .find(|record| record.address == address)
-        .expect("the instruction");
-    call.go_call = Some(Box::new(crate::analysis::GoCallEvidence {
-        layout: crate::go_pclntab::GoPclnLayout::Go120,
-        caller_entry: TEXT,
-        caller_table_entry_file_offset: 0,
-        callee: None,
-        stack_callee: None,
-        abi: None,
-    }));
 }
 
 /// The guard bounds the index where the convention keeps its register, and the

@@ -6477,13 +6477,11 @@ fn function_end_calls(
         .or_else(|| {
             let (&start, &end) = extents.range(..=address).next_back()?;
             let end = end.filter(|&end| address < end && end <= next && starts_function(end))?;
-            Some(format!(
-                "the range 0x{start:x}..0x{end:x} that a table of the image declares ends with it"
-            ))
+            Some(range_ends_with_call(start, end, false))
         })
         .or_else(|| {
             let (start, end) = cover?.range(address)?;
-            (end <= next).then(|| format!("the unwind row 0x{start:x}..0x{end:x} ends with it"))
+            (end <= next).then(|| range_ends_with_call(start, end, true))
         })
         .or_else(|| {
             // They are in order. Most calls have none close behind them.
@@ -6515,6 +6513,16 @@ fn function_end_calls(
         }
     }
     found
+}
+
+/// The evidence of a call that is the last instruction of a range: the unwind
+/// `row` around it, or the range a table declares.
+pub(crate) fn range_ends_with_call(start: u64, end: u64, row: bool) -> String {
+    if row {
+        format!("the unwind row 0x{start:x}..0x{end:x} ends with it")
+    } else {
+        format!("the range 0x{start:x}..0x{end:x} that a table of the image declares ends with it")
+    }
 }
 
 /// Prefix of the warning naming a jump by which a compiler-split part of a

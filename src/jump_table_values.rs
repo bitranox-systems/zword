@@ -5,7 +5,7 @@
 //! against one bound for the function ([`Reading`]). The table reader itself
 //! is `checked_rows`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use iced_x86::{
@@ -153,6 +153,9 @@ pub(crate) struct Reading {
     /// The function whose instruction starts were read last, and they: the
     /// bytes of the image alone say them, whatever the graph.
     pub(super) starts: Option<(std::ops::Range<u64>, Vec<bool>)>,
+    /// For each callee looked at, the assumption by which no call of it
+    /// returns, if there is one (`callee_ends`): the image alone says it too.
+    pub(super) callee_ends: HashMap<u64, Option<String>>,
 }
 
 impl Reading {
@@ -162,6 +165,7 @@ impl Reading {
             tables: 0,
             left: Some(MAX_WORK),
             starts: None,
+            callee_ends: HashMap::new(),
         }
     }
 
@@ -193,16 +197,35 @@ impl Reading {
 
 /// What the jumps of one graph share while their tables are read.
 pub(super) struct Pass<'a> {
+    pub(super) image: &'a Image,
     /// The blocks that lead to each block, by its start.
     pub(super) into: Option<HashMap<u64, Vec<&'a Block>>>,
     /// What the graph shows of the stack frame, once it was asked.
     pub(super) frame: Option<Option<Rc<super::origin::Frame>>>,
     pub(super) reading: &'a mut Reading,
+    /// Whether a path ends at a call of a function that does not return by
+    /// `callee_ends`.
+    pub(super) ends_at_callees: bool,
+    /// The functions called on the paths looked at for one jump or, with
+    /// `ends_at_callees`, those of them that a path ended at.
+    pub(super) callees: BTreeSet<u64>,
     /// Whether `Calls::Forget` gave up a value that the convention keeps.
     pub(super) forgot_kept: bool,
 }
 
 impl<'a> Pass<'a> {
+    pub(super) fn new(image: &'a Image, reading: &'a mut Reading) -> Self {
+        Self {
+            image,
+            into: None,
+            frame: None,
+            reading,
+            ends_at_callees: false,
+            callees: BTreeSet::new(),
+            forgot_kept: false,
+        }
+    }
+
     /// Counts `work`; `None` once there was too much.
     pub(super) fn spend(&mut self, work: usize) -> Option<()> {
         let left = &mut self.reading.left;
@@ -665,7 +688,8 @@ pub(super) enum Walk<S> {
 /// Walks every path to instruction `at` of `block` backward, looking for
 /// `state`. `at_instruction` says for each instruction but the jumps what is
 /// looked for in front of it, and `at_start` whether a path may go on from
-/// the start of a block to the ones that lead there. None as soon as one of
+/// the start of a block to the ones that lead there. A path that ends at a call
+/// ([`Pass::ends_path`]) is left out. None as soon as one of
 /// the two refuses, an instruction does not decode, or there was too much
 /// work.
 pub(super) fn walk_back<'a, S: Copy + Eq + std::hash::Hash>(
@@ -678,11 +702,14 @@ pub(super) fn walk_back<'a, S: Copy + Eq + std::hash::Hash>(
     let mut pending = vec![(block, at, state)];
     let mut seen: HashSet<(u64, S)> = HashSet::new();
     'paths: while let Some((block, at, mut state)) = pending.pop() {
-        for record in block.instructions[..at].iter().rev() {
+        for (at, record) in block.instructions[..at].iter().enumerate().rev() {
             pass.spend(1)?;
             let instruction = decode_any(record)?;
             if is_jump(&instruction) {
                 continue;
+            }
+            if pass.ends_path(graph, block, at, &instruction) {
+                continue 'paths;
             }
             match at_instruction(&instruction, state)? {
                 Walk::On(next) => state = next,
@@ -712,6 +739,7 @@ fn rest_is_clear<'a>(
     pass: &mut Pass<'a>,
 ) -> Option<Vec<Register>> {
     let mut kept = Vec::new();
+    let mut set = false;
     walk_back(
         graph,
         (block, at, register),
@@ -747,6 +775,7 @@ fn rest_is_clear<'a>(
                 }
             };
             if sets && clears {
+                set = true;
                 return Some(Walk::Settled);
             }
             if sets
@@ -759,7 +788,8 @@ fn rest_is_clear<'a>(
         },
         |block| (!entered_from_outside(graph, block)).then_some(()),
     )?;
-    Some(kept)
+    // Paths that all end at calls prove nothing.
+    set.then_some(kept)
 }
 
 /// The rows the selector admits when every way into `block` is the in-range
@@ -799,6 +829,13 @@ pub(super) fn guarded_rows<'a>(
         let (from, next) = (way[0], way[1]);
         pass.spend(way.iter().map(|block| block.instructions.len()).sum())?;
         let Some(guard) = unsigned_branch(from) else {
+            let mut ends = false;
+            for (at, record) in from.instructions.iter().enumerate() {
+                ends |= pass.ends_path(graph, from, at, &decode_any(record)?);
+            }
+            if ends {
+                continue;
+            }
             if tried > MAX_WAYS || way.len() > MAX_WAY || entered_from_outside(graph, from) {
                 return None;
             }

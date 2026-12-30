@@ -270,7 +270,9 @@ pub(super) fn called_behind(graph: &FunctionGraph, block: &Block, from: usize) -
 /// Follows what `place` holds at instruction `at` of `block` back over every
 /// path, through 64-bit moves, to the instructions that make it. `makes` says
 /// whether such an instruction is one that is looked for. No instruction on
-/// the way may change the stack slot `unchanged`.
+/// the way may change the stack slot `unchanged`. Where every path ends at a
+/// call ([`Pass::ends_path`]) `makes` sees no instruction, and this says
+/// nothing: a caller needs what `makes` found.
 fn made<'a>(
     graph: &'a FunctionGraph,
     from: (&'a Block, usize, Place),

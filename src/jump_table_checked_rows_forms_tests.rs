@@ -370,12 +370,10 @@ fn the_work_of_all_jumps_together_is_bounded() -> anyhow::Result<()> {
     assert!(table.is_some());
     let block = graph.blocks.iter().find(|block| block.start == TEXT);
     let mut reading = super::Reading::new();
-    let mut pass = super::Pass {
-        frame: None,
-        into: None,
-        reading: &mut reading,
-        forgot_kept: false,
-    };
+    // The bound is on the work, whatever the image.
+    let image = build_elf_of(forms::APART.code, &[(TEXT, forms::APART.size)], &[]);
+    let image = image_of(&image, "work bound")?;
+    let mut pass = super::Pass::new(&image, &mut reading);
     let mut reads = 0;
     while pass
         .predecessors(&graph, block.expect("the entry"))
